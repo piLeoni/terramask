@@ -156,10 +156,91 @@ pub fn join_areas(areas: &[Area], clip: Option<[f64; 4]>) -> Vec<Area> {
         }
     }
     for key in order {
-        let list = &cut[&key];
-        emit(list[0], solid(list.iter().flat_map(|a| &a.rings), true, clip));
+        for group in touching(&cut[&key]) {
+            emit(group[0], solid(group.iter().flat_map(|a| &a.rings), true, clip));
+        }
     }
     out
+}
+
+/// A tile edge line: whether it runs north-south, and where (counted at the
+/// deepest zoom of the tiles).
+type EdgeLine = (bool, i64);
+/// A stretch of a piece's ring along an edge line: from, to, the piece.
+type Stretch = (f64, f64, usize);
+
+/// Cut pieces of one kind gathered into the groups that touch across tile
+/// edges, each to be joined on its own: one union of every forest piece on
+/// a wide map is far slower than many small ones. Two pieces touch when they
+/// lie along the same tile edge line over a common stretch (each tile
+/// rounds its side of the cut on its own, so within a thousandth of a tile).
+fn touching<'a>(pieces: &[&'a Area]) -> Vec<Vec<&'a Area>> {
+    let deepest = pieces.iter().filter_map(|a| a.tile).map(|t| t.z).max().unwrap_or(0);
+    // Along each edge line, (vertical?, line at the deepest zoom): the
+    // stretches pieces lie along, (from, to, piece).
+    let mut lines: HashMap<EdgeLine, Vec<Stretch>> = HashMap::new();
+    let mut tol = 0.0f64;
+    for (i, a) in pieces.iter().enumerate() {
+        let Some(t) = a.tile else { continue };
+        let [x0, y0, x1, y1] = t.merc_bounds();
+        let eps = t.merc_size() * 1e-7;
+        tol = tol.max(t.merc_size() * 1e-3);
+        let up = 1i64 << (deepest - t.z);
+        // Each edge: whether it runs north-south, its line, and the
+        // coordinate of a point that says a point lies on it.
+        let edges = [
+            (true, t.x as i64 * up, 0usize, x0),
+            (true, (t.x as i64 + 1) * up, 0, x1),
+            (false, t.y as i64 * up, 1, y1),
+            (false, (t.y as i64 + 1) * up, 1, y0),
+        ];
+        for r in &a.rings {
+            let n = r.points.len();
+            for k in 0..n {
+                let (p, q) = (r.points[k], r.points[(k + 1) % n]);
+                for &(vertical, line, axis, at) in &edges {
+                    if (p[axis] - at).abs() < eps && (q[axis] - at).abs() < eps {
+                        let along = 1 - axis;
+                        let (lo, hi) = (p[along].min(q[along]), p[along].max(q[along]));
+                        lines.entry((vertical, line)).or_default().push((lo, hi, i));
+                    }
+                }
+            }
+        }
+    }
+    let mut parent: Vec<usize> = (0..pieces.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for stretches in lines.values_mut() {
+        stretches.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // A run of overlapping stretches is one piece of ground.
+        let (mut reach, mut held) = (f64::NEG_INFINITY, usize::MAX);
+        for &(lo, hi, i) in stretches.iter() {
+            if lo <= reach + tol && held != usize::MAX {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, held));
+                parent[a] = b;
+            }
+            if hi > reach || held == usize::MAX {
+                (reach, held) = (hi.max(reach), i);
+            }
+        }
+    }
+    let mut groups: Vec<Vec<&Area>> = Vec::new();
+    let mut slot: HashMap<usize, usize> = HashMap::new();
+    for (i, &piece) in pieces.iter().enumerate() {
+        let r = root(&mut parent, i);
+        let g = *slot.entry(r).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(piece);
+    }
+    groups
 }
 
 /// See [`crate::Features::joined`].
@@ -329,6 +410,21 @@ mod tests {
         let joined = out.iter().find(|x| x.rings.len() == 1 && (signed_area(&x.rings[0].points) - 0.0125 * m * m).abs() < 1e-6 * m * m);
         assert!(joined.is_some(), "a 0.1 square and a 0.05 one, as one ring");
         assert!(out.iter().all(|x| x.tile.is_none() && x.layer == "building"));
+    }
+
+    #[test]
+    fn far_apart_pieces_of_a_kind_are_joined_apart() {
+        // Two parks, each cut by the seam, one high and one low in the tile:
+        // two areas, each one ring.
+        let parks = [in_tile(0, 0.9, 0.1, 0.1), in_tile(1, 0.0, 0.1, 0.05), in_tile(0, 0.9, 0.7, 0.1), in_tile(1, 0.0, 0.7, 0.1)];
+        let out = join_areas(&parks, None);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|a| a.rings.len() == 1));
+        // Groups: the two low pieces, the two high ones.
+        let refs: Vec<&Area> = parks.iter().collect();
+        let groups = touching(&refs);
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|g| g.len() == 2));
     }
 
     #[test]

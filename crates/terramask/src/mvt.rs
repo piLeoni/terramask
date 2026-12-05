@@ -112,8 +112,7 @@ impl Value {
 /// some layers, and no use for drawing. `name:latin`, `name:en`, `name_en` and
 /// `name_int` stay so non-Latin places can be labelled in Latin script.
 fn translated_name(key: &str) -> bool {
-    !matches!(key, "name:latin" | "name:en" | "name_en" | "name_int")
-        && (key.starts_with("name:") || key.starts_with("name_"))
+    !matches!(key, "name:latin" | "name:en" | "name_en" | "name_int") && (key.starts_with("name:") || key.starts_with("name_"))
 }
 
 fn read_layer(buf: &[u8], filter: &Filter, out: &mut TileFeatures) -> Result<(), String> {
