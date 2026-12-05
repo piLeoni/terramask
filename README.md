@@ -98,7 +98,7 @@ terramask.fetch(vineyard, width=1200, select=["landuse:cemetery", "park:*"])   #
 | `rivers`   | `water:river waterway:river,stream`                       |
 | `land`     | each tile less its `ocean`                                |
 | `forest`, `glacier`, `wetland`, `sand`, `rock`, `grass`, `farmland` | `landcover:wood`, `:ice`, `:wetland`… |
-| `parks`    | `park:*` (national parks, nature reserves, protected areas) |
+| `parks`    | `park:!historic,!historic_site,!historic_district,!world_heritage_convention` (national parks, nature reserves, protected areas; not the heritage districts and sites the layer also holds) |
 | `urban`    | `landuse:residential,commercial,industrial,retail`        |
 | `buildings`| `building:*`                                              |
 | `roads`    | `transportation:motorway,trunk,primary,secondary,tertiary,minor,service,busway,raceway` |
@@ -110,7 +110,8 @@ Any layer and class of the [OpenMapTiles schema](https://openmaptiles.org/schema
 can be named as `layer:class,class`, or `layer:*` for all of it. A name picks
 a class or a subclass: city parks are `landcover:park` (subclass `park` of
 class `grass`), footways `transportation:footway`; `landcover:grass/grass` is
-the lawns alone, not the rest of class `grass`. Only the layers asked for
+the lawns alone, not the rest of class `grass`. A name after `!` is left
+out: `park:!historic` is every protected area but the historic ones. Only the layers asked for
 are downloaded and cached, each on its own, so asking for forests after water
 fetches the tiles once more, and only their `landcover`. GeoJSON features
 carry `layer`, `class`, `subclass` and the other attributes of the tile

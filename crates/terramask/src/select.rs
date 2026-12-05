@@ -9,7 +9,8 @@ pub const LAND: &str = "land";
 /// Named selections, as rules: `layer:class,class` or `layer:*`. A name in a
 /// rule picks a class or a subclass: `landcover:park` is the parks among
 /// landcover `grass`; `landcover:grass/grass` is that subclass of that class
-/// only.
+/// only. A name after `!` is left out: `park:!historic` is every class but
+/// that one.
 pub const PRESETS: &[(&str, &str)] = &[
     ("water", "water:ocean,lake,river,dock waterway:river,canal,stream"),
     ("ocean", "water:ocean"),
@@ -23,7 +24,11 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("rock", "landcover:rock"),
     ("grass", "landcover:grass"),
     ("farmland", "landcover:farmland"),
-    ("parks", "park:*"),
+    // The park layer is every protected area, its class the protection's own
+    // title: the green ones cannot be listed (Naturschutzgebiet, State Park…),
+    // so the parks are all of it but the places kept for their history (a
+    // heritage district over city blocks, a castle).
+    ("parks", "park:!historic,!historic_site,!historic_district,!world_heritage_convention"),
     ("urban", "landuse:residential,commercial,industrial,retail"),
     ("buildings", "building:*"),
     ("roads", "transportation:motorway,trunk,primary,secondary,tertiary,minor,service,busway,raceway"),
@@ -32,17 +37,23 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("rail", "transportation:rail,transit"),
 ];
 
-/// Features of one layer whose class or subclass is listed; no names keeps
-/// them all.
+/// Features of one layer whose class or subclass is listed (no names keeps
+/// them all), less those whose class or subclass is in `except`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rule {
     pub layer: String,
     pub classes: Vec<String>,
+    pub except: Vec<String>,
 }
 
 impl Rule {
     pub fn new(layer: &str, classes: &[&str]) -> Self {
-        Rule { layer: layer.into(), classes: classes.iter().map(|c| c.to_string()).collect() }
+        Rule { layer: layer.into(), classes: classes.iter().map(|c| c.to_string()).collect(), except: Vec::new() }
+    }
+
+    /// Every class of `layer` but these.
+    pub fn all_but(layer: &str, except: &[&str]) -> Self {
+        Rule { except: except.iter().map(|c| c.to_string()).collect(), ..Rule::new(layer, &[]) }
     }
 
     pub fn matches(&self, layer: &str, class: &str) -> bool {
@@ -56,7 +67,29 @@ impl Rule {
             Some((a, b)) => a == class && b == subclass,
             None => c == class || (!subclass.is_empty() && c == subclass),
         };
-        self.layer == layer && (self.classes.is_empty() || self.classes.iter().any(named))
+        self.layer == layer && (self.classes.is_empty() || self.classes.iter().any(named)) && !self.except.iter().any(named)
+    }
+
+    /// One rule keeping what either keeps (rules of one layer merge).
+    fn absorb(&mut self, r: Rule) {
+        let (every, r_every) = (self.classes.is_empty(), r.classes.is_empty());
+        let named = |cs: &[String], c: &String| cs.contains(c);
+        self.except = match (every, r_every) {
+            // Left out only where both leave it out.
+            (true, true) => self.except.iter().filter(|c| named(&r.except, c)).cloned().collect(),
+            (true, false) => self.except.iter().filter(|c| !named(&r.classes, c)).cloned().collect(),
+            (false, true) => r.except.iter().filter(|c| !named(&self.classes, c)).cloned().collect(),
+            (false, false) => self.except.iter().filter(|c| named(&r.except, c)).cloned().collect(),
+        };
+        if every || r_every {
+            self.classes.clear();
+        } else {
+            for c in r.classes {
+                if !self.classes.contains(&c) {
+                    self.classes.push(c);
+                }
+            }
+        }
     }
 
     fn parse(s: &str) -> Result<Rule, Error> {
@@ -70,11 +103,13 @@ impl Rule {
         if classes == "*" {
             return Ok(Rule::new(layer, &[]));
         }
-        let classes: Vec<&str> = classes.split(',').filter(|c| !c.is_empty()).collect();
-        if classes.is_empty() {
+        let names: Vec<&str> = classes.split(',').filter(|c| !c.is_empty()).collect();
+        if names.is_empty() {
             return Err(Error::Input(format!("{s:?}: no classes; write {layer}:* for every feature of the layer")));
         }
-        Ok(Rule::new(layer, &classes))
+        let (out, kept): (Vec<&str>, Vec<&str>) = names.into_iter().partition(|c| c.starts_with('!'));
+        let out: Vec<&str> = out.iter().map(|c| &c[1..]).filter(|c| !c.is_empty()).collect();
+        Ok(Rule { except: out.iter().map(|c| c.to_string()).collect(), ..Rule::new(layer, &kept) })
     }
 }
 
@@ -111,7 +146,7 @@ impl Filter {
     /// `swimming_pool`) and line classes (`river`, `canal`, `stream`,
     /// `ditch`, `drain`).
     pub fn water<A: AsRef<str>, L: AsRef<str>>(areas: &[A], lines: &[L]) -> Self {
-        let rule = |layer: &str, c: Vec<String>| Rule { layer: layer.into(), classes: c };
+        let rule = |layer: &str, c: Vec<String>| Rule { layer: layer.into(), classes: c, except: Vec::new() };
         let mut rules = Vec::new();
         if !areas.is_empty() {
             rules.push(rule("water", areas.iter().map(|c| c.as_ref().to_string()).collect()));
@@ -123,7 +158,8 @@ impl Filter {
     }
 
     /// From preset names (see [`PRESETS`]) and rules: `layer:class,class`,
-    /// or `layer:*` for every feature of a layer.
+    /// `layer:*` for every feature of a layer, `layer:!class` for every one
+    /// but that class.
     ///
     /// ```
     /// let f = terramask::Filter::parse(&["forest", "parks", "landuse:cemetery"]).unwrap();
@@ -137,8 +173,7 @@ impl Filter {
             for spec in specs.split_whitespace() {
                 let r = Rule::parse(spec)?;
                 match rules.iter_mut().find(|q| q.layer == r.layer) {
-                    Some(q) if q.classes.is_empty() || r.classes.is_empty() => q.classes.clear(),
-                    Some(q) => q.classes.extend(r.classes.into_iter().filter(|c| !q.classes.contains(c)).collect::<Vec<_>>()),
+                    Some(q) => q.absorb(r),
                     None => rules.push(r),
                 }
             }
@@ -197,6 +232,20 @@ mod tests {
         assert_eq!(f.layers(), ["landcover", "building", "transportation"]);
         let lawns = Filter::parse(&["landcover:grass/grass"]).unwrap();
         assert!(lawns.keeps("landcover", "grass", "grass") && !lawns.keeps("landcover", "grass", "scrub"));
+    }
+
+    #[test]
+    fn parks_are_the_protected_areas_but_the_historic_ones() {
+        let f = Filter::parse(&["parks"]).unwrap();
+        assert!(f.matches("park", "nature_reserve") && f.matches("park", "Naturschutzgebiet"));
+        assert!(!f.matches("park", "historic") && !f.matches("park", "world_heritage_convention"));
+        // Asked for by name, a class left out comes back; every class, all of them.
+        assert!(Filter::parse(&["parks", "park:historic"]).unwrap().matches("park", "historic"));
+        assert_eq!(Filter::parse(&["parks", "park:*"]).unwrap().rules, vec![Rule::new("park", &[])]);
+        let both = Filter::parse(&["park:!a,!b", "park:!b,!c"]).unwrap();
+        assert_eq!(both.rules, vec![Rule::all_but("park", &["b"])]);
+        assert!(both.matches("park", "a") && !both.matches("park", "b"));
+        assert!(Filter::parse(&["park:!"]).unwrap().matches("park", "anything"));
     }
 
     #[test]
